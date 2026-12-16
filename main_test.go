@@ -1,143 +1,181 @@
 package main
 
+// These tests talk to LocalStack. check() reads DynamoDB and S3 directly,
+// so every test proves the item and the object match.
+
 import (
-	"bytes"
-	"mime/multipart"
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
+var mux *http.ServeMux
 
-func resetFiles() {
-	files = map[int]string{}
-	nextID = 1
+// Runs once before all tests.
+func TestMain(m *testing.M) {
+	if err := setup(context.Background()); err != nil {
+		panic(err)
+	}
+	mux = newMux()
+	os.Exit(m.Run())
 }
 
-func uploadRequest(t *testing.T, method, url, filename string) *http.Request {
+// do sends a request to the API and returns the status code and body.
+func do(method, path, body string) (int, string) {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	return rec.Code, rec.Body.String()
+}
+
+// check fails the test unless the DynamoDB item and the S3 object for id
+// both equal want. Pass nil to check that neither exists.
+func check(t *testing.T, id string, want *Book) {
 	t.Helper()
+	ctx := context.Background()
 
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-
-	part, err := writer.CreateFormFile("file", filename)
+	var item *Book
+	out, err := db.GetItem(ctx, &dynamodb.GetItemInput{
+		TableName: aws.String(tableName),
+		Key:       map[string]types.AttributeValue{"id": &types.AttributeValueMemberS{Value: id}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	part.Write([]byte("fake data"))
-	writer.Close()
-
-	req := httptest.NewRequest(method, url, &body)
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	return req
-}
-
-func TestPostFile(t *testing.T){
-	resetFiles()
-	req := uploadRequest(t, http.MethodPost, "/files/1", "report.xlsx")
-	req.SetPathValue("id", "1")
-	rec := httptest.NewRecorder()
-
-	uploadHandler(rec,req)
-
-	if rec.Code != http.StatusCreated {
-		t.Errorf("expected 201, got %d", rec.Code)
-	}
-	if !strings.Contains(rec.Body.String(), "report.xlsx") {
-	t.Errorf("expected report.xlsx in response, got %q", rec.Body.String())
-	}
-}
-
-func TestPostUnsupportedFileType(t *testing.T){
-	resetFiles()
-	req := uploadRequest(t, http.MethodPost, "/files/1", "report.pdf")
-	req.SetPathValue("id", "1")
-	rec := httptest.NewRecorder()
-
-	uploadHandler(rec,req)
-
-	if rec.Code != http.StatusUnsupportedMediaType {
-		t.Errorf("expected 415, got %d", rec.Code)
-	}
-	if strings.Contains(rec.Body.String(), "report.pdf") {
-		t.Errorf("did not expect report.pdf in response, got %q", rec.Body.String())	
+	if out.Item != nil {
+		item = &Book{}
+		attributevalue.UnmarshalMap(out.Item, item)
 	}
 
-
-}
-
-func TestDeleteFileReturns(t *testing.T) {
-	resetFiles()
-	files[1] = "report.xlsx"
-
-	req := httptest.NewRequest(http.MethodDelete, "/files/1", nil)
-	req.SetPathValue("id", "1")
-	rec := httptest.NewRecorder()
-
-	deleteHandler(rec, req)
-
-	if rec.Code != http.StatusNoContent {
-		t.Errorf("expected 204, got %d", rec.Code)
+	var obj *Book
+	if o, err := s3Client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(bucketName), Key: aws.String(objectKey(id)),
+	}); err == nil {
+		obj = &Book{}
+		json.NewDecoder(o.Body).Decode(obj)
+		o.Body.Close()
 	}
-	if _, exists := files[1]; exists {
-		t.Errorf("expected file 1 to be deleted, but it still exists")
+
+	if want == nil {
+		if item != nil || obj != nil {
+			t.Fatalf("expected nothing stored, got item=%v object=%v", item, obj)
+		}
+		return
+	}
+	if item == nil || obj == nil || *item != *want || *obj != *want {
+		t.Fatalf("want %v in both, got item=%v object=%v", *want, item, obj)
 	}
 }
 
-func TestGetWithOneFile(t *testing.T){
-	resetFiles()
-	files[1] = "report.xlsx"
 
-	req := httptest.NewRequest(http.MethodGet, "/files/1", nil)
-	req.SetPathValue("id", "1")
-	rec := httptest.NewRecorder()
 
-	getHandler(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Errorf("expected 200, got %d", rec.Code)
+func TestPostStoresItemAndObject(t *testing.T) {
+	code, _ := do("POST", "/books", `{"id":"post1","bookname":"Dune","author":"Frank Herbert"}`)
+	if code != 201 {
+		t.Fatalf("status %d, want 201", code)
 	}
-	if files[1] != "report.xlsx" {
-		t.Errorf("expected file 1 to be report.xlsx, got %q", files[1])
+	check(t, "post1", &Book{"post1", "Dune", "Frank Herbert"})
+}
+
+func TestGetReturnsStoredJSON(t *testing.T) {
+	do("POST", "/books", `{"id":"get1","bookname":"Dune","author":"Frank Herbert"}`)
+
+	code, body := do("GET", "/books/get1", "")
+	if code != 200 {
+		t.Fatalf("got status %d, want 200", code)
+	}
+	var got Book
+	json.Unmarshal([]byte(body), &got)
+	want := Book{"get1", "Dune", "Frank Herbert"}
+	if got != want {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	check(t, "get1", &want)
+}
+
+func TestGetNoResults(t *testing.T) {
+	code, _ := do("GET", "/books/missing1", "")
+	if code != 404 {
+		t.Fatalf("got status %d, want 404", code)
+	}
+	check(t, "missing1", nil)
+}
+
+func TestGetNoParameters(t *testing.T) {
+	do("POST", "/books", `{"id":"list1","bookname":"Dune","author":"Frank Herbert"}`)
+
+	code, body := do("GET", "/books", "")
+	if code != 200 {
+		t.Fatalf("got status %d, want 200", code)
+	}
+	if !strings.Contains(body, `"list1"`) {
+		t.Fatalf("list does not include list1: %s", body)
+	}
+	check(t, "list1", &Book{"list1", "Dune", "Frank Herbert"})
+}
+
+func TestGetIncorrectParameters(t *testing.T) {
+	t.Skip("TODO: needs step 1b (id validation) before the API returns 400")
+
+	code, _ := do("GET", "/books/bad%21id", "")
+	if code != 400 {
+		t.Fatalf("got status %d, want 400", code)
 	}
 }
 
-func TestGetAllWithFilesReturns(t *testing.T) {
-	resetFiles()
-	files[1] = "report.xlsx"
-	files[2] = "report_2.xlsx"
+func TestPostDuplicate(t *testing.T) {
+	do("POST", "/books", `{"id":"dup1","bookname":"Dune","author":"Frank Herbert"}`)
 
-	req := httptest.NewRequest(http.MethodGet, "/files", nil)
-	rec := httptest.NewRecorder()
-
-	getAllHandler(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Errorf("expected 200, got %d", rec.Code)
+	code, _ := do("POST", "/books", `{"id":"dup1","bookname":"Other","author":"Someone"}`)
+	if code != 409 {
+		t.Fatalf("got status %d, want 409", code)
 	}
-	if files[1] != "report.xlsx" {
-		t.Errorf("expected file 1 to be report.xlsx, got %q", files[1])
-	}
-	if files[2] != "report_2.xlsx" {
-		t.Errorf("expected file 2 to be report_2.xlsx, got %q", files[2])
-	}
+	check(t, "dup1", &Book{"dup1", "Dune", "Frank Herbert"}) 
 }
 
-func TestReplaceOneFile(t *testing.T) {
-	resetFiles()
-	files[1] = "report.xlsx"
+func TestPutUpdatesExisting(t *testing.T) {
+	do("POST", "/books", `{"id":"put1","bookname":"Dune","author":"Frank Herbert"}`)
 
-	req := uploadRequest(t, http.MethodPut, "/files/1", "report_2.xlsx")
-	req.SetPathValue("id", "1")
-	rec := httptest.NewRecorder()
-
-	replaceHandler(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Errorf("expected 200, got %d", rec.Code)
+	code, _ := do("PUT", "/books/put1", `{"id":"put1","bookname":"Dune Messiah","author":"Frank Herbert"}`)
+	if code != 200 {
+		t.Fatalf("got status %d, want 200", code)
 	}
-	if files[1] != "report_2.xlsx" {
-		t.Errorf("expected file 1 to be report_2.xlsx, got %q", files[1])
+	check(t, "put1", &Book{"put1", "Dune Messiah", "Frank Herbert"})
+}
+
+func TestPutNoValidTarget(t *testing.T) {
+	code, _ := do("PUT", "/books/put404", `{"id":"put404","bookname":"Ghost","author":"Nobody"}`)
+	if code != 404 {
+		t.Fatalf("got status %d, want 404", code)
 	}
+	check(t, "put404", nil)
+}
+
+func TestDeleteRemovesItemAndObject(t *testing.T) {
+	do("POST", "/books", `{"id":"del1","bookname":"Dune","author":"Frank Herbert"}`)
+
+	code, _ := do("DELETE", "/books/del1", "")
+	if code != 204 {
+		t.Fatalf("got status %d, want 204", code)
+	}
+	check(t, "del1", nil)
+}
+
+func TestDeleteNoValidTarget(t *testing.T) {
+	code, _ := do("DELETE", "/books/del404", "")
+	if code != 404 {
+		t.Fatalf("got status %d, want 404", code)
+	}
+	check(t, "del404", nil)
 }

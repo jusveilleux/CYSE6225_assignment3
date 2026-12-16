@@ -46,7 +46,7 @@ func errJSON(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-// serverError logs the real error for us and sends the client a generic message.
+
 func serverError(w http.ResponseWriter, where string, err error) {
 	log.Printf("%s: %v", where, err)
 	errJSON(w, http.StatusInternalServerError, "internal server error")
@@ -65,41 +65,34 @@ func readBook(w http.ResponseWriter, r *http.Request) (Book, bool) {
 	return b, true
 }
 
-// saveBook writes the book to DynamoDB (the item) and S3 (the JSON object).
-func saveBook(ctx context.Context, b Book) error {
-	//For my own sanity MarshalMap takes the book and converts it into an attributevalue
-	//This is what I need for the putitem for Dynamodb
-	item, err := attributevalue.MarshalMap(b)
-	if err != nil {
-		return err
-	}
-	if _, err := db.PutItem(ctx, &dynamodb.PutItemInput{
-		TableName: aws.String(tableName),
-		Item:      item,
-	}); err != nil {
-		return err
-	}
-
-	body, err := json.Marshal(b)
-	if err != nil {
-		return err
-	}
-	_, err = s3Client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:      aws.String(bucketName),
-		Key:         aws.String(objectKey(b.ID)),
-		Body:        bytes.NewReader(body),
-		ContentType: aws.String("application/json"),
-	})
-	return err
-}
 
 func createBook(w http.ResponseWriter, r *http.Request) {
 	b, ok := readBook(w, r)
 	if !ok {
-		return // readBook already sent the 400
+		return
 	}
-	if err := saveBook(r.Context(), b); err != nil {
-		serverError(w, "createBook", err)
+	//For my own sanity MarshalMap takes the book and converts it into an attributevalue
+	//This is what I need for the putitem for Dynamodb
+	item, err := attributevalue.MarshalMap(b)
+	if err != nil {
+		serverError(w, "createBook marshal", err)
+		return
+	}
+	if _, err := db.PutItem(r.Context(), &dynamodb.PutItemInput{
+		TableName:           aws.String(tableName),
+		Item:                item,
+		ConditionExpression: aws.String("attribute_not_exists(id)"),
+	}); err != nil {
+		if isConditionFailed(err) {
+			errJSON(w, http.StatusConflict, "a book with that id already exists")
+			return
+		}
+		serverError(w, "createBook item", err)
+		return
+	}
+
+	if err := putObject(r.Context(), b); err != nil {
+		serverError(w, "createBook object", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, b)
@@ -162,6 +155,38 @@ func updateBook(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, b)
 }
 
+func updateBook(w http.ResponseWriter, r *http.Request) {
+	b, ok := readBook(w, r)
+	if !ok {
+		return
+	}
+	b.ID = r.PathValue("id")
+
+	item, err := attributevalue.MarshalMap(b)
+	if err != nil {
+		serverError(w, "updateBook marshal", err)
+		return
+	}
+	if _, err := db.PutItem(r.Context(), &dynamodb.PutItemInput{
+		TableName:           aws.String(tableName),
+		Item:                item,
+		ConditionExpression: aws.String("attribute_exists(id)"),       
+	}); err != nil {
+		if isConditionFailed(err) {
+			errJSON(w, http.StatusConflict, "book not found")     
+			return
+		}
+		serverError(w, "updateBook item", err)
+		return
+	}
+
+	if err := putObject(r.Context(), b); err != nil {
+		serverError(w, "updateBook object", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, b)                              
+}
+
 func deleteBook(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
@@ -170,10 +195,12 @@ func deleteBook(w http.ResponseWriter, r *http.Request) {
 		Key: map[string]types.AttributeValue{
 			"id": &types.AttributeValueMemberS{Value: id},
 		},
+		ConditionExpression: aws.String("attribute_exists(id)"),
 	}); err != nil {
 		serverError(w, "deleteBook item", err)
 		return
 	}
+	
 
 	if _, err := s3Client.DeleteObject(r.Context(), &s3.DeleteObjectInput{
 		Bucket: aws.String(bucketName),
