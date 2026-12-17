@@ -1,5 +1,6 @@
+#!/usr/bin/env bash
+cd "$(dirname "$0")"
+if [ -f .env ]; then set -a; . <(tr -d '\r' < .env); set +a; fi
 
-set -e
-
-docker build -t cyse6225_assignment_3 .
-docker run --rm -p 8000:8000 
+docker compose -f compose.yml up --build
+docker compose -f compose.yml down

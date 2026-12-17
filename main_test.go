@@ -17,16 +17,32 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/config"
 )
 
 var mux *http.ServeMux
 
-// Runs once before all tests.
 func TestMain(m *testing.M) {
-	if err := setup(context.Background()); err != nil {
+	ctx := context.Background()
+	awsCfg, err := config.LoadDefaultConfig(ctx)
+	if err != nil {
 		panic(err)
 	}
-	mux = newMux()
+	db = dynamodb.NewFromConfig(awsCfg)
+	s3Client = s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		o.UsePathStyle = true
+	})
+	if err := ensureResources(ctx); err != nil {
+		panic(err)
+	}
+
+	mux = http.NewServeMux()
+	mux.HandleFunc("POST /books", createBook)
+	mux.HandleFunc("GET /books", listBooks)
+	mux.HandleFunc("GET /books/{id}", getBook)
+	mux.HandleFunc("PUT /books/{id}", updateBook)
+	mux.HandleFunc("DELETE /books/{id}", deleteBook)
+
 	os.Exit(m.Run())
 }
 
@@ -126,7 +142,6 @@ func TestGetNoParameters(t *testing.T) {
 }
 
 func TestGetIncorrectParameters(t *testing.T) {
-	t.Skip("TODO: needs step 1b (id validation) before the API returns 400")
 
 	code, _ := do("GET", "/books/bad%21id", "")
 	if code != 400 {

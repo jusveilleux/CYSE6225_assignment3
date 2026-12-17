@@ -8,7 +8,7 @@ import (
 	"log"
 	"net/http"
 	"time"
-
+	"regexp" 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
@@ -31,8 +31,10 @@ const (
 
 var (
 	db       *dynamodb.Client
-	s3Client *s3.Client
+	s3Client *s3.Client	
 )
+
+var validID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 func objectKey(id string) string { return "books/" + id + ".json" }
 
@@ -65,6 +67,26 @@ func readBook(w http.ResponseWriter, r *http.Request) (Book, bool) {
 	return b, true
 }
 
+
+func isConditionFailed(err error) bool {
+	var ccf *types.ConditionalCheckFailedException
+	return errors.As(err, &ccf)
+}
+
+
+func putObject(ctx context.Context, b Book) error {
+	body, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	_, err = s3Client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(bucketName),
+		Key:         aws.String(objectKey(b.ID)),
+		Body:        bytes.NewReader(body),
+		ContentType: aws.String("application/json"),
+	})
+	return err
+}
 
 func createBook(w http.ResponseWriter, r *http.Request) {
 	b, ok := readBook(w, r)
@@ -101,6 +123,11 @@ func createBook(w http.ResponseWriter, r *http.Request) {
 func getBook(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
+		if !validID.MatchString(id) {
+			errJSON(w, http.StatusBadRequest, "invalid id")
+			return
+		}
+	
 	out, err := db.GetItem(r.Context(), &dynamodb.GetItemInput{
 		TableName: aws.String(tableName),
 		Key: map[string]types.AttributeValue{
@@ -141,19 +168,6 @@ func listBooks(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, list)
 }
 
-func updateBook(w http.ResponseWriter, r *http.Request) {
-	b, ok := readBook(w, r)
-	if !ok {
-		return
-	}
-	b.ID = r.PathValue("id")
-
-	if err := saveBook(r.Context(), b); err != nil {
-		serverError(w, "updateBook", err)
-		return
-	}
-	writeJSON(w, http.StatusOK, b)
-}
 
 func updateBook(w http.ResponseWriter, r *http.Request) {
 	b, ok := readBook(w, r)
@@ -170,10 +184,10 @@ func updateBook(w http.ResponseWriter, r *http.Request) {
 	if _, err := db.PutItem(r.Context(), &dynamodb.PutItemInput{
 		TableName:           aws.String(tableName),
 		Item:                item,
-		ConditionExpression: aws.String("attribute_exists(id)"),       
+		ConditionExpression: aws.String("attribute_exists(id)"),
 	}); err != nil {
 		if isConditionFailed(err) {
-			errJSON(w, http.StatusConflict, "book not found")     
+			errJSON(w, http.StatusNotFound, "book not found")
 			return
 		}
 		serverError(w, "updateBook item", err)
@@ -184,7 +198,7 @@ func updateBook(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "updateBook object", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, b)                              
+	writeJSON(w, http.StatusOK, b)
 }
 
 func deleteBook(w http.ResponseWriter, r *http.Request) {
@@ -197,10 +211,13 @@ func deleteBook(w http.ResponseWriter, r *http.Request) {
 		},
 		ConditionExpression: aws.String("attribute_exists(id)"),
 	}); err != nil {
+		if isConditionFailed(err) {
+			errJSON(w, http.StatusNotFound, "book not found")
+			return
+		}
 		serverError(w, "deleteBook item", err)
 		return
 	}
-	
 
 	if _, err := s3Client.DeleteObject(r.Context(), &s3.DeleteObjectInput{
 		Bucket: aws.String(bucketName),
